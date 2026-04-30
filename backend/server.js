@@ -39,12 +39,47 @@ const geminiApiKey = readEnv("GEMINI_API_KEY");
 const hasValidGeminiApiKey = !isPlaceholderApiKey(geminiApiKey);
 const geminiModel = readEnv("GEMINI_MODEL", "gemini-2.5-flash");
 const geminiFallbackModel = readEnv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite");
+const allowedOrigins = clientOrigin
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/$/, ""))
+  .filter(Boolean);
 
-app.use(
-  cors({
-    origin: clientOrigin,
-  })
-);
+function isAllowedOrigin(origin) {
+  if (!origin) {
+    return true;
+  }
+
+  const normalizedOrigin = origin.replace(/\/$/, "");
+
+  if (allowedOrigins.includes(normalizedOrigin)) {
+    return true;
+  }
+
+  if (/^https:\/\/.*\.vercel\.app$/i.test(normalizedOrigin)) {
+    return true;
+  }
+
+  if (/^http:\/\/localhost:\d+$/i.test(normalizedOrigin)) {
+    return true;
+  }
+
+  return false;
+}
+
+const corsOptions = {
+  origin(origin, callback) {
+    if (isAllowedOrigin(origin)) {
+      return callback(null, true);
+    }
+
+    return callback(new Error(`CORS origin not allowed: ${origin}`));
+  },
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+};
+
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
 app.use(express.json());
 
 if (!hasValidGeminiApiKey) {

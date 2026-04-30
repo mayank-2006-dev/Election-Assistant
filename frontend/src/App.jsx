@@ -1,8 +1,7 @@
 import axios from "axios";
 import { useMemo, useState } from "react";
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || "http://localhost:3000";
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "";
 
 const electionSteps = [
   {
@@ -138,7 +137,9 @@ function App() {
     } catch (error) {
       const fallback =
         error?.response?.data?.error ||
-        "The assistant could not respond right now. Please check the backend connection and API key.";
+        (error?.request
+          ? "The assistant could not reach the backend. Make sure the backend server is running on port 3000."
+          : "The assistant could not respond right now. Please check the backend connection and API key.");
 
       setChat([...nextChat, { role: "assistant", content: fallback }]);
     } finally {
