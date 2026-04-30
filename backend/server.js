@@ -2,14 +2,43 @@ import cors from "cors";
 import dotenv from "dotenv";
 import express from "express";
 
-dotenv.config({ path: new URL("./.env", import.meta.url) });
+const envPaths = [
+  new URL("./.env", import.meta.url),
+  new URL("../.env", import.meta.url),
+];
+
+for (const path of envPaths) {
+  dotenv.config({ path, override: false });
+}
+
+function readEnv(name, fallback = "") {
+  const value = process.env[name];
+
+  if (typeof value !== "string") {
+    return fallback;
+  }
+
+  const trimmed = value.trim();
+  return trimmed || fallback;
+}
+
+function isPlaceholderApiKey(value) {
+  if (!value) {
+    return true;
+  }
+
+  return ["api_key", "your_api_key_here", "replace_me"].includes(
+    value.toLowerCase()
+  );
+}
 
 const app = express();
-const port = process.env.PORT || 3000;
-const clientOrigin = process.env.CLIENT_ORIGIN || "http://localhost:5173";
-const geminiApiKey = process.env.GEMINI_API_KEY;
-const geminiModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-const geminiFallbackModel = process.env.GEMINI_FALLBACK_MODEL || "gemini-2.5-flash-lite";
+const port = Number(readEnv("PORT", "3000"));
+const clientOrigin = readEnv("CLIENT_ORIGIN", "http://localhost:5173");
+const geminiApiKey = readEnv("GEMINI_API_KEY");
+const hasValidGeminiApiKey = !isPlaceholderApiKey(geminiApiKey);
+const geminiModel = readEnv("GEMINI_MODEL", "gemini-2.5-flash");
+const geminiFallbackModel = readEnv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite");
 
 app.use(
   cors({
@@ -18,8 +47,10 @@ app.use(
 );
 app.use(express.json());
 
-if (!geminiApiKey) {
-  console.warn("GEMINI_API_KEY is missing. Chat endpoint will return an error until it is configured.");
+if (!hasValidGeminiApiKey) {
+  console.warn(
+    "GEMINI_API_KEY is missing or still using a placeholder value. Chat endpoint will return an error until it is configured."
+  );
 }
 
 const systemPrompt = `
@@ -75,37 +106,67 @@ function sleep(ms) {
 
 async function callGemini(model, message) {
   const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
 
-  const geminiResponse = await fetch(geminiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      generationConfig: {
-        temperature: 0.3,
-        topP: 0.8,
-        maxOutputTokens: 160,
+  try {
+    const geminiResponse = await fetch(geminiUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
       },
-      contents: [
-        {
-          parts: [
-            {
-              text: `${systemPrompt}\n\nUser question: ${message}\n\nRemember: respond with short bullets or short numbered steps only.`,
-            },
-          ],
+      signal: controller.signal,
+      body: JSON.stringify({
+        generationConfig: {
+          temperature: 0.3,
+          topP: 0.8,
+          maxOutputTokens: 160,
         },
-      ],
-    }),
-  });
+        contents: [
+          {
+            parts: [
+              {
+                text: `${systemPrompt}\n\nUser question: ${message}\n\nRemember: respond with short bullets or short numbered steps only.`,
+              },
+            ],
+          },
+        ],
+      }),
+    });
 
-  const geminiData = await geminiResponse.json();
+    const geminiData = await geminiResponse.json();
 
-  return { geminiResponse, geminiData };
+    return { geminiResponse, geminiData };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function extractReply(geminiData) {
+  const texts =
+    geminiData?.candidates?.[0]?.content?.parts
+      ?.map((part) => (typeof part?.text === "string" ? part.text.trim() : ""))
+      .filter(Boolean) || [];
+
+  if (texts.length > 0) {
+    return texts.join("\n");
+  }
+
+  const finishReason = geminiData?.candidates?.[0]?.finishReason;
+  if (finishReason && finishReason !== "STOP") {
+    return `Gemini returned no usable text. Finish reason: ${finishReason}.`;
+  }
+
+  return "";
 }
 
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, service: "election-assistant-api" });
+  res.json({
+    ok: true,
+    service: "election-assistant-api",
+    aiConfigured: hasValidGeminiApiKey,
+    model: geminiModel,
+  });
 });
 
 app.post("/api/chat", async (req, res) => {
@@ -115,9 +176,9 @@ app.post("/api/chat", async (req, res) => {
     return res.status(400).json({ error: "A valid message is required." });
   }
 
-  if (!geminiApiKey) {
+  if (!hasValidGeminiApiKey) {
     return res.status(500).json({
-      error: "Gemini API key is not configured on the backend yet.",
+      error: "Gemini API key is not configured on the backend yet. Set GEMINI_API_KEY in backend/.env or the repo root .env.",
     });
   }
 
@@ -134,11 +195,16 @@ app.post("/api/chat", async (req, res) => {
         const { geminiResponse, geminiData } = await callGemini(model, message);
 
         if (geminiResponse.ok) {
-          const reply =
-            geminiData?.candidates?.[0]?.content?.parts
-              ?.map((part) => part?.text)
-              .filter(Boolean)
-              .join("\n") || "No reply received from Gemini.";
+          const reply = extractReply(geminiData);
+
+          if (!reply) {
+            lastErrorStatus = 502;
+            lastErrorMessage =
+              geminiData?.promptFeedback?.blockReason
+                ? `Gemini blocked the response: ${geminiData.promptFeedback.blockReason}.`
+                : "Gemini returned an empty response.";
+            break;
+          }
 
           return res.json({ reply: formatReply(reply), model });
         }
@@ -167,8 +233,9 @@ app.post("/api/chat", async (req, res) => {
   } catch (error) {
     console.error("Gemini request failed:", error);
     const providerMessage =
-      error?.message ||
-      "The AI assistant could not process the request right now.";
+      error?.name === "AbortError"
+        ? "Gemini request timed out. Please try again."
+        : error?.message || "The AI assistant could not process the request right now.";
 
     return res.status(500).json({
       error: providerMessage,
